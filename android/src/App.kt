@@ -324,7 +324,7 @@ class ImageActivity : Activity() {
         selection.onSelectedTextChanged = { t -> if (t == null) panel.dismiss() else panel.preview(t) }
         setContentView(FrameLayout(this).apply {
             addView(selection, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-            addView(status, statusChipParams(this))
+            addView(status, statusChipParams(this@ImageActivity))
             addView(toolbar, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
             addView(panel, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM))
         })
