@@ -1,0 +1,90 @@
+name: build
+on:
+  workflow_dispatch:
+    inputs:
+      windows: { description: 'Build Windows', type: boolean, default: true }
+      android: { description: 'Build Android APK', type: boolean, default: true }
+jobs:
+  windows:
+    if: ${{ inputs.windows }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      # The Windows runner project is generated here, so it always matches the Flutter version.
+      - name: Create the Windows runner
+        shell: pwsh
+        run: |
+          if (-not (Test-Path windows)) { flutter create --platforms=windows --project-name screen_text_copy --org app.screentextcopy . }
+          Remove-Item test\widget_test.dart -ErrorAction SilentlyContinue
+
+      - run: flutter pub get
+      - name: Analyze (errors fail the build; warnings and hints do not)
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+      - run: flutter test
+      - run: flutter build windows --release
+
+      - name: Bundle Tesseract (offline OCR) with the app
+        shell: pwsh
+        run: |
+          choco install tesseract --no-progress -y
+          $src = 'C:\Program Files\Tesseract-OCR'
+          $rel = 'build\windows\x64\runner\Release'
+          $dst = "$rel\tesseract"
+          New-Item -ItemType Directory -Force "$dst\tessdata" | Out-Null
+          Copy-Item "$src\tesseract.exe", "$src\*.dll" $dst
+          if (Test-Path "$src\tessdata\configs") { Copy-Item "$src\tessdata\configs" "$dst\tessdata\configs" -Recurse }
+          foreach ($l in 'eng','hin','nep','chi_sim','jpn','kor') {
+            Invoke-WebRequest "https://github.com/tesseract-ocr/tessdata_fast/raw/main/$l.traineddata" -OutFile "$dst\tessdata\$l.traineddata"
+          }
+          Copy-Item THIRD_PARTY_NOTICES.md $rel
+          Get-ChildItem $dst | Select-Object Name, Length
+
+      - name: Test that the bundled OCR runs
+        shell: pwsh
+        run: |
+          $t = 'build\windows\x64\runner\Release\tesseract'
+          & "$t\tesseract.exe" --version
+          & "$t\tesseract.exe" --list-langs --tessdata-dir "$t\tessdata"
+
+      - name: Package for the Microsoft Store (MSIX)
+        run: dart run msix:create --build-windows false
+
+      - name: Zip the portable build
+        shell: pwsh
+        run: Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath screen-text-copy-windows.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screen-text-copy-store-msix
+          path: build/windows/x64/runner/Release/*.msix
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screen-text-copy-windows
+          path: screen-text-copy-windows.zip
+
+  android:
+    if: ${{ inputs.android }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screen-text-copy-android-apk
+          path: android/build/outputs/apk/debug/*.apk
