@@ -1,0 +1,38 @@
+name: screen_text_copy
+description: Select, copy and translate text from your screen or any image.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  ffi: ^2.1.0
+  file_picker: ^8.0.0
+  window_manager: ^0.4.0
+  hotkey_manager: ^0.2.0
+  share_plus: ^10.0.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+  msix: ^3.16.0
+
+flutter:
+  uses-material-design: true
+
+# Microsoft Store package. Replace the three values marked PARTNER CENTER with the ones shown in
+# Partner Center > your app > Product identity. See README.md.
+msix_config:
+  display_name: Screen Text Copy
+  publisher_display_name: YOUR NAME            # PARTNER CENTER: Publisher display name
+  identity_name: YOUR.IDENTITY.NAME            # PARTNER CENTER: Package/Identity/Name
+  publisher: CN=00000000-0000-0000-0000-000000000000   # PARTNER CENTER: Package/Identity/Publisher
+  msix_version: 1.0.0.0
+  logo_path: assets/logo.png
+  languages: en-us
+  capabilities: internetClient
+  store: true

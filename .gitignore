@@ -1,0 +1,13 @@
+# Android
+android/.gradle/
+android/build/
+android/local.properties
+*.jks
+*.keystore
+# Flutter / Windows (the windows runner is generated in CI)
+.dart_tool/
+build/
+windows/
+.flutter-plugins*
+pubspec.lock
+.idea/
