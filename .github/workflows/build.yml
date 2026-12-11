@@ -4,7 +4,29 @@ on:
     inputs:
       windows: { description: 'Build Windows', type: boolean, default: true }
       android: { description: 'Build Android APK', type: boolean, default: true }
+      backup: { description: 'Backup: zip of the repository with full git history', type: boolean, default: true }
 jobs:
+  backup:
+    if: ${{ inputs.backup }}
+    runs-on: ubuntu-latest            # a few seconds, uses almost no Actions minutes
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0              # full history, not just the last commit
+      - name: Zip the whole repository (including .git history)
+        run: |
+          STAMP=$(date -u +%Y%m%d-%H%M)
+          mkdir -p "$RUNNER_TEMP/bk"
+          zip -r -q "$RUNNER_TEMP/bk/${GITHUB_REPOSITORY##*/}-backup-$STAMP.zip" . -x '*.zip~'
+          ls -la "$RUNNER_TEMP/bk"
+      - name: Upload backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: repository-backup
+          path: ${{ runner.temp }}/bk/*.zip
+          compression-level: 0        # already a zip
+          retention-days: 30
+
   windows:
     if: ${{ inputs.windows }}
     runs-on: windows-latest
