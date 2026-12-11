@@ -11,6 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # windows-latest no longer has unzip on PATH, and flutter-action needs it
+      - run: choco install unzip --no-progress -y
+
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -83,6 +86,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.11.1"
+      # Android allows only .xml files here; drop any stray upload
+      - run: find res -type f ! -name '*.xml' -print -delete
       - run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with:
