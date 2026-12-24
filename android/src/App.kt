@@ -115,7 +115,7 @@ class AssistSession(private val ctx: Context) : VoiceInteractionSession(ctx) {
         val pn = TranslationPanel(ctx, scope).also { panel = it }
         val tb = SelectionToolbar(ctx).apply {
             addAction("Copy") { copySelection() }
-            addAction("Search") { withSelection { startAssistantActivity(TextActions.searchIntent(context, it)); hide() } }
+            addAction("Search") { withSelection { startAssistantActivity(selection?.selectionCrop()?.let { img -> googleImageIntent(context, img) } ?: TextActions.searchIntent(context, it)); hide() } }
             addAction("Translate") { withSelection { dismiss(); pn.translate(it) } }
             addAction("Share") { withSelection { startAssistantActivity(TextActions.shareIntent(it)); hide() } }
             addAction("QR") { withSelection { QrShare.text(this, it) } }
@@ -326,7 +326,7 @@ class ImageActivity : Activity() {
         val panel = TranslationPanel(this, scope)
         toolbar = SelectionToolbar(this).apply {
             addAction("Copy") { copySelection() }
-            addAction("Search") { withSelection { startActivity(TextActions.searchIntent(context, it)) } }
+            addAction("Search") { withSelection { startActivity(selection?.selectionCrop()?.let { img -> googleImageIntent(context, img) } ?: TextActions.searchIntent(context, it)) } }
             addAction("Translate") { withSelection { dismiss(); panel.translate(it) } }
             addAction("Share") { withSelection { startActivity(TextActions.shareIntent(it)) } }
             addAction("QR") { withSelection { QrShare.text(this, it) } }
@@ -618,6 +618,17 @@ class SelectionView(ctx: Context) : View(ctx) {
         onBoxSettled?.invoke(RectF(ox, oy, ox + bm.width * scale, oy + bm.height * scale))
     }
 
+    /** The part of the picture covered by the selected words. */
+    fun selectionCrop(): Bitmap? {
+        val bm = bmp ?: return null
+        if (a < 0 || b < 0) return null
+        val u = RectF(words[a].rect)
+        for (i in minOf(a, b)..maxOf(a, b)) u.union(words[i].rect)
+        u.inset(-12f, -12f)
+        if (!u.intersect(0f, 0f, bm.width.toFloat(), bm.height.toFloat())) return null
+        return Bitmap.createBitmap(bm, u.left.toInt(), u.top.toInt(), u.width().toInt().coerceAtLeast(1), u.height().toInt().coerceAtLeast(1))
+    }
+
     private fun clearBox() { removeCallbacks(longPress); box = null; onBoxSettled?.invoke(null) }
 
     private val dim = Paint().apply { color = Color.argb(0x55, 0, 0, 0) }
@@ -782,6 +793,18 @@ class SelectionView(ctx: Context) : View(ctx) {
         }
         return true
     }
+}
+
+/** Opens [img] in the Google app (Lens), or null if the app is unavailable. */
+fun googleImageIntent(ctx: Context, img: Bitmap): Intent? {
+    val f = File(File(ctx.cacheDir, "shared").apply { mkdirs() }, "search.png")
+    f.outputStream().use { img.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    val u = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
+    val i = Intent(Intent.ACTION_SEND).setType("image/png").setPackage("com.google.android.googlequicksearchbox")
+        .putExtra(Intent.EXTRA_STREAM, u)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    i.clipData = ClipData.newRawUri("image", u)
+    return i.takeIf { it.resolveActivity(ctx.packageManager) != null }
 }
 
 // ===== BoxToolbar =====
@@ -1318,7 +1341,7 @@ object QrShare {
             .flatMap { it.inetAddresses.toList() }
             .firstOrNull { it is java.net.Inet4Address && it.isSiteLocalAddress }
         if (ip == null) {
-            Toast.makeText(from.context, "Connect to Wi-Fi or turn on your hotspot", Toast.LENGTH_LONG).show()
+            show(from, null, "No Wi-Fi or hotspot. Use the button below for any network.\n\nTap elsewhere to close.", null) { upload(from, data, type, name) }
             return
         }
         val server = java.net.ServerSocket(0)
@@ -1343,15 +1366,50 @@ object QrShare {
             } catch (_: java.io.IOException) { }
         }.start()
         show(from, "http://${ip.hostAddress}:${server.localPort}$path",
-            "Scan on a device on the same Wi-Fi or hotspot to download. Tap to close.", server)
+            "Scan on a device on the same Wi-Fi or hotspot to download. Tap to close.", server) { upload(from, data, type, name) }
     }
 
-    private fun show(from: View, content: String, caption: String, server: java.net.ServerSocket?) {
+    /** Temporary public upload (Litterbox, deleted after 1 hour); only runs when the button is tapped. */
+    private fun upload(from: View, data: ByteArray, type: String, name: String) {
+        Toast.makeText(from.context, "Uploading...", Toast.LENGTH_SHORT).show()
+        Thread {
+            val url = try {
+                val edge = "stc" + java.util.UUID.randomUUID().toString().replace("-", "")
+                val c = java.net.URL("https://litterbox.catbox.moe/resources/internals/api.php").openConnection() as java.net.HttpURLConnection
+                c.connectTimeout = 15000; c.readTimeout = 60000; c.doOutput = true
+                c.setRequestProperty("Content-Type", "multipart/form-data; boundary=$edge")
+                c.setRequestProperty("User-Agent", "ScreenTextCopy")
+                c.outputStream.use { o ->
+                    fun w(t: String) = o.write(t.toByteArray())
+                    for ((k, v) in listOf("reqtype" to "fileupload", "time" to "1h"))
+                        w("--$edge\r\nContent-Disposition: form-data; name=\"$k\"\r\n\r\n$v\r\n")
+                    w("--$edge\r\nContent-Disposition: form-data; name=\"fileToUpload\"; filename=\"$name\"\r\nContent-Type: $type\r\n\r\n")
+                    o.write(data)
+                    w("\r\n--$edge--\r\n")
+                }
+                c.inputStream.bufferedReader().use { it.readText().trim() }.takeIf { it.startsWith("https://") }
+            } catch (_: java.io.IOException) { null }
+            from.post {
+                if (url != null) show(from, url, "Scan from any network. Link lasts 1 hour. Tap to close.", null)
+                else show(from, null, "Upload failed. Check your internet and try again. Tap to close.", null)
+            }
+        }.start()
+    }
+
+    private fun show(from: View, content: String?, caption: String, server: java.net.ServerSocket?, online: (() -> Unit)? = null) {
         val root = from.rootView as? ViewGroup ?: return
         val ctx = from.context
-        val hints = mapOf(com.google.zxing.EncodeHintType.CHARACTER_SET to "UTF-8", com.google.zxing.EncodeHintType.MARGIN to 4)
-        val m = com.google.zxing.qrcode.QRCodeWriter().encode(content, com.google.zxing.BarcodeFormat.QR_CODE, 600, 600, hints)
-        val px = IntArray(600 * 600) { if (m.get(it % 600, it / 600)) Color.BLACK else Color.WHITE }
+        val qr = content?.let {
+            try {
+                val hints = mapOf(com.google.zxing.EncodeHintType.CHARACTER_SET to "UTF-8", com.google.zxing.EncodeHintType.MARGIN to 4)
+                val m = com.google.zxing.qrcode.QRCodeWriter().encode(it, com.google.zxing.BarcodeFormat.QR_CODE, 600, 600, hints)
+                val px = IntArray(600 * 600) { i -> if (m.get(i % 600, i / 600)) Color.BLACK else Color.WHITE }
+                Bitmap.createBitmap(px, 600, 600, Bitmap.Config.ARGB_8888)
+            } catch (e: com.google.zxing.WriterException) {
+                Toast.makeText(ctx, "Couldn't make the QR code", Toast.LENGTH_LONG).show()
+                server?.close(); return
+            }
+        }
         val overlay = object : LinearLayout(ctx) {
             override fun onDetachedFromWindow() { super.onDetachedFromWindow(); server?.close() }
             override fun onWindowVisibilityChanged(v: Int) {
@@ -1364,12 +1422,15 @@ object QrShare {
         overlay.setBackgroundColor(Color.argb(0xEE, 0, 0, 0))
         overlay.elevation = 100f
         val side = (ctx.resources.displayMetrics.widthPixels * 0.8f).toInt()
-        overlay.addView(android.widget.ImageView(ctx).apply {
-            setImageBitmap(Bitmap.createBitmap(px, 600, 600, Bitmap.Config.ARGB_8888))
-        }, LinearLayout.LayoutParams(side, side))
+        if (qr != null) overlay.addView(android.widget.ImageView(ctx).apply { setImageBitmap(qr) },
+            LinearLayout.LayoutParams(side, side))
         overlay.addView(TextView(ctx).apply {
             text = caption; setTextColor(Color.WHITE); gravity = Gravity.CENTER; setPadding(48, 36, 48, 0)
         })
+        if (online != null) overlay.addView(android.widget.Button(ctx).apply {
+            text = "Any network: upload (public link, 1 hour)"
+            setOnClickListener { server?.close(); root.removeView(overlay); online() }
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = 36 })
         overlay.setOnClickListener { server?.close(); root.removeView(overlay) }
         root.addView(overlay, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
