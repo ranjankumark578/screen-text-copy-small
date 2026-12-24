@@ -1,5 +1,9 @@
 package com.example.silentocr
 
+import java.io.File
+import androidx.core.content.FileProvider
+import android.view.ViewConfiguration
+import android.view.HapticFeedbackConstants
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -110,17 +114,20 @@ class AssistSession(private val ctx: Context) : VoiceInteractionSession(ctx) {
         val pn = TranslationPanel(ctx, scope).also { panel = it }
         val tb = SelectionToolbar(ctx).apply {
             addAction("Copy") { copySelection() }
+            addAction("Search") { withSelection { startAssistantActivity(TextActions.searchIntent(it)); hide() } }
             addAction("Translate") { withSelection { dismiss(); pn.translate(it) } }
             addAction("Share") { withSelection { startAssistantActivity(TextActions.shareIntent(it)); hide() } }
             addAction("Select all") { selection?.selectAll() }
         }.also { toolbar = it }
         sel.onSelectionSettled = { r -> if (r == null) tb.dismiss() else tb.showNear(r) }
         sel.onSelectedTextChanged = { t -> if (t == null) pn.dismiss() else pn.preview(t) }
+        val bt = boxToolbar(ctx, sel) { intent, done -> if (intent != null) startAssistantActivity(intent); if (done) hide() }
         return FrameLayout(ctx).apply {
             addView(sel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(st, statusChipParams(ctx))
             addView(tb, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
             addView(pn, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM))
+            addView(bt, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
         }
     }
 
@@ -316,6 +323,7 @@ class ImageActivity : Activity() {
         val panel = TranslationPanel(this, scope)
         toolbar = SelectionToolbar(this).apply {
             addAction("Copy") { copySelection() }
+            addAction("Search") { withSelection { startActivity(TextActions.searchIntent(it)) } }
             addAction("Translate") { withSelection { dismiss(); panel.translate(it) } }
             addAction("Share") { withSelection { startActivity(TextActions.shareIntent(it)) } }
             addAction("Select all") { selection.selectAll() }
@@ -327,6 +335,8 @@ class ImageActivity : Activity() {
             addView(status, statusChipParams(this@ImageActivity))
             addView(toolbar, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
             addView(panel, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM))
+            addView(boxToolbar(this@ImageActivity, selection) { i, _ -> if (i != null) startActivity(i) },
+                FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
         })
 
         val uri = imageUri()
@@ -451,7 +461,7 @@ class MainActivity : Activity() {
         col.addView(TextView(this).apply { text = "Screen Text Copy"; textSize = 24f })
         col.addView(TextView(this).apply {
             textSize = 16f; setPadding(0, pad, 0, pad)
-            text = "Copy text from any image. Reading and copying work offline; the image never leaves your phone. Translate sends only the selected text to the MyMemory translation service.\n\n" +
+            text = "Copy text from any image. Reading and copying work offline; the image never leaves your phone. Translate sends only the selected text to the MyMemory translation service. Search and Share send what you choose to the browser or app you pick.\n\n" +
                 "EASIEST: in Gallery, Photos, or the screenshot toolbar, tap Share and choose Screen Text Copy. " +
                 "Then drag over the words and tap Copy.\n\n" +
                 "Or tap the button below to pick an image."
@@ -565,6 +575,33 @@ class SelectionView(ctx: Context) : View(ctx) {
     private var words: List<WordBox> = emptyList()
     private var a = -1
     private var b = -1
+    private var box: RectF? = null          // picture area, in image pixels
+    private var downX = 0f
+    private var downY = 0f
+    var onBoxSettled: ((RectF?) -> Unit)? = null
+    private val longPress = Runnable {
+        a = -1; b = -1; box = RectF(); performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        onSelectedTextChanged?.invoke(null); invalidate()
+    }
+    private val edge = Paint().apply { style = Paint.Style.STROKE; color = Color.WHITE; strokeWidth = 4f }
+
+    /** The boxed part of the image, or null. */
+    fun boxImage(): Bitmap? {
+        val bm = bmp ?: return null
+        val q = box ?: return null
+        val l = q.left.toInt().coerceIn(0, bm.width - 1); val t = q.top.toInt().coerceIn(0, bm.height - 1)
+        val w = q.width().toInt().coerceAtMost(bm.width - l); val h = q.height().toInt().coerceAtMost(bm.height - t)
+        return if (w < 8 || h < 8) null else Bitmap.createBitmap(bm, l, t, w, h)
+    }
+
+    /** Words whose centre is inside the box, line by line. */
+    fun boxText(): String? {
+        val q = box ?: return null
+        return words.filter { q.contains(it.rect.centerX(), it.rect.centerY()) }
+            .groupBy { it.line }.values.joinToString("\n") { l -> l.joinToString(" ") { it.text } }.ifEmpty { null }
+    }
+
+    private fun clearBox() { removeCallbacks(longPress); box = null; onBoxSettled?.invoke(null) }
 
     private val dim = Paint().apply { color = Color.argb(0x55, 0, 0, 0) }
     private val outline = Paint().apply {
@@ -588,6 +625,7 @@ class SelectionView(ctx: Context) : View(ctx) {
 
     /** Shows the image straight away, before any text is known. */
     fun setImage(image: Bitmap) {
+        clearBox()
         bmp = image; words = emptyList(); a = -1; b = -1; invalidate()
         onSelectionSettled?.invoke(null); onSelectedTextChanged?.invoke(null)
     }
@@ -597,22 +635,25 @@ class SelectionView(ctx: Context) : View(ctx) {
      * so a late, better result never moves words under their finger.
      */
     fun setWords(w: List<WordBox>): Boolean {
-        if (a >= 0) return false
+        if (a >= 0 || box != null) return false
         words = w; invalidate(); return true
     }
 
     /** Forget everything (image, words, selection): nothing from the last session may stay visible. */
     fun clear() {
+        clearBox()
         bmp = null; words = emptyList(); a = -1; b = -1; invalidate()
         onSelectionSettled?.invoke(null); onSelectedTextChanged?.invoke(null)
     }
 
     fun setContent(image: Bitmap, w: List<WordBox>) {
+        clearBox()
         bmp = image; words = w; a = -1; b = -1; invalidate()
         onSelectionSettled?.invoke(null); onSelectedTextChanged?.invoke(null)
     }
 
     fun selectAll() {
+        clearBox()
         if (words.isNotEmpty()) { a = 0; b = words.lastIndex; invalidate()
             onSelectionSettled?.invoke(selectionBounds()); onSelectedTextChanged?.invoke(selectedText())
         }
@@ -667,6 +708,8 @@ class SelectionView(ctx: Context) : View(ctx) {
             r.set(ox + w.rect.left * scale, oy + w.rect.top * scale, ox + w.rect.right * scale, oy + w.rect.bottom * scale)
             c.drawRect(r, if (i in lo..hi) fill else outline)
         }
+        box?.let { r.set(ox + it.left * scale, oy + it.top * scale, ox + it.right * scale, oy + it.bottom * scale)
+            c.drawRect(r, edge) }
     }
 
     /** Word under (x,y) in view space; nearest word within a finger-sized slop, else -1. */
@@ -687,20 +730,74 @@ class SelectionView(ctx: Context) : View(ctx) {
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        val bm = bmp ?: return true
+        metrics(bm)
+        val moved = hypot(e.x - downX, e.y - downY) > ViewConfiguration.get(context).scaledTouchSlop
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
-                val i = hit(e.x, e.y); a = i; b = i; invalidate()
+                clearBox(); downX = e.x; downY = e.y
+                val i = hit(e.x, e.y); a = i; b = i
+                // Starting away from text draws a box; holding still on text does too.
+                if (i < 0) box = RectF() else postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
+                invalidate()
                 onSelectionSettled?.invoke(null)          // hide the toolbar while selecting
                 onSelectedTextChanged?.invoke(selectedText())
             }
-            MotionEvent.ACTION_MOVE -> if (a >= 0) {
-                val i = hit(e.x, e.y); if (i >= 0 && i != b) { b = i; invalidate(); onSelectedTextChanged?.invoke(selectedText()) }
+            MotionEvent.ACTION_MOVE -> {
+                if (moved) removeCallbacks(longPress)
+                if (box != null) {
+                    fun ix(x: Float) = ((x - ox) / scale).coerceIn(0f, bm.width.toFloat())
+                    fun iy(y: Float) = ((y - oy) / scale).coerceIn(0f, bm.height.toFloat())
+                    box = RectF(ix(downX), iy(downY), ix(e.x), iy(e.y)).apply { sort() }
+                    invalidate()
+                } else if (a >= 0) {
+                    val i = hit(e.x, e.y); if (i >= 0 && i != b) { b = i; invalidate(); onSelectedTextChanged?.invoke(selectedText()) }
+                }
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> onSelectionSettled?.invoke(selectionBounds())
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                removeCallbacks(longPress)
+                val q = box
+                if (q == null) onSelectionSettled?.invoke(selectionBounds())
+                else if (q.width() * scale < 24 || q.height() * scale < 24) { box = null; invalidate() }
+                else onBoxSettled?.invoke(RectF(ox + q.left * scale, oy + q.top * scale, ox + q.right * scale, oy + q.bottom * scale))
+            }
         }
         return true
     }
+}
+
+// ===== BoxToolbar =====
+/** Actions for a boxed picture area. [run] gets an intent to start (or null) and whether we are done. */
+fun boxToolbar(ctx: Context, sel: SelectionView, run: (Intent?, Boolean) -> Unit): SelectionToolbar {
+    fun toast(m: String) = Toast.makeText(ctx, m, Toast.LENGTH_SHORT).show()
+    fun uri(): Uri? = sel.boxImage()?.let { img ->
+        val f = File(File(ctx.cacheDir, "shared").apply { mkdirs() }, "selection.png")
+        f.outputStream().use { img.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
+    }
+    fun send(title: String) {
+        val u = uri() ?: return
+        val i = Intent(Intent.ACTION_SEND).setType("image/png").putExtra(Intent.EXTRA_STREAM, u)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        i.clipData = ClipData.newRawUri("image", u)
+        run(Intent.createChooser(i, title).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION), true)
+    }
+    val tb = SelectionToolbar(ctx).apply {
+        addAction("Copy image") {
+            val u = uri() ?: return@addAction
+            ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newUri(ctx.contentResolver, "image", u))
+            toast("Image copied"); run(null, true)
+        }
+        addAction("Copy text") {
+            val t = sel.boxText()
+            if (t == null) toast("No text in this box") else { TextActions.copy(ctx, t); toast("Copied"); run(null, true) }
+        }
+        addAction("Search image") { send("Search with (e.g. Google Lens)") }
+        addAction("Share") { send("Share image") }
+    }
+    sel.onBoxSettled = { r -> if (r == null) tb.dismiss() else tb.showNear(r) }
+    return tb
 }
 
 // ===== StatusChip.kt =====
@@ -726,6 +823,10 @@ object TextActions {
         ctx.getSystemService(ClipboardManager::class.java)
             .setPrimaryClip(ClipData.newPlainText("Text from screen", text))
     }
+
+    /** Web search in the browser. */
+    fun searchIntent(text: String): Intent = Intent(Intent.ACTION_VIEW,
+        Uri.parse("https://www.google.com/search?q=" + Uri.encode(text.take(1500)))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
     /** Opens the share sheet. */
     fun shareIntent(text: String): Intent = Intent.createChooser(
