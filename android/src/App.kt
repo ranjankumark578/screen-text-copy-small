@@ -359,6 +359,7 @@ class ImageActivity : Activity() {
             val bmp = withContext(Dispatchers.IO) { decode(uri) }
             if (bmp == null) { fail("Couldn't open this image"); return@launch }
             selection.setImage(bmp)                  // the image appears at once
+            selection.original = uri
             val words = try {
                 // Words appear as soon as the first (fast) pass has them; the enhanced pass may improve them later.
                 withContext(Dispatchers.Default) { WordOcr.run(bmp) { first -> scope.launch { showWords(first) } } }
@@ -586,6 +587,19 @@ class SelectionView(ctx: Context) : View(ctx) {
     private var downX = 0f
     private var downY = 0f
     var onBoxSettled: ((RectF?) -> Unit)? = null
+    var original: Uri? = null            // source file of an opened/shared image
+
+    /** The untouched source file and its type, when the box covers the whole picture. */
+    fun originalFile(): Pair<ByteArray, String>? {
+        val u = original ?: return null
+        val bm = bmp ?: return null
+        val q = box ?: return null
+        if (q.left > 1 || q.top > 1 || q.right < bm.width - 1 || q.bottom < bm.height - 1) return null
+        return try {
+            val type = context.contentResolver.getType(u)?.takeIf { it.startsWith("image/") } ?: return null
+            context.contentResolver.openInputStream(u)?.use { it.readBytes() }?.let { it to type }
+        } catch (e: Exception) { null }
+    }
     private val longPress = Runnable {
         a = -1; b = -1; box = RectF(); performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         onSelectedTextChanged?.invoke(null); invalidate()
@@ -811,14 +825,23 @@ fun googleImageIntent(ctx: Context, img: Bitmap): Intent? {
 /** Actions for a boxed picture area. [run] gets an intent to start (or null) and whether we are done. */
 fun boxToolbar(ctx: Context, sel: SelectionView, run: (Intent?, Boolean) -> Unit): SelectionToolbar {
     fun toast(m: String) = Toast.makeText(ctx, m, Toast.LENGTH_SHORT).show()
-    fun uri(): Uri? = sel.boxImage()?.let { img ->
-        val f = File(File(ctx.cacheDir, "shared").apply { mkdirs() }, "selection.png")
-        f.outputStream().use { img.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
+    var mime = "image/png"
+    fun uri(): Uri? {
+        val dir = File(ctx.cacheDir, "shared").apply { mkdirs() }
+        val src = sel.originalFile()
+        mime = src?.second ?: "image/png"
+        val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "png"
+        val f = File(dir, "selection.$ext")
+        if (src != null) f.writeBytes(src.first)
+        else {
+            val img = sel.boxImage() ?: return null
+            f.outputStream().use { img.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        }
+        return FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
     }
     fun send(title: String) {
         val u = uri() ?: return
-        val i = Intent(Intent.ACTION_SEND).setType("image/png").putExtra(Intent.EXTRA_STREAM, u)
+        val i = Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, u)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         i.clipData = ClipData.newRawUri("image", u)
         // Search goes straight to the Google app (Lens) when it is installed.
@@ -839,6 +862,12 @@ fun boxToolbar(ctx: Context, sel: SelectionView, run: (Intent?, Boolean) -> Unit
         addAction("Search image") { send("Search with (e.g. Google Lens)") }
         addAction("Share") { send("Share image") }
         addAction("QR") {
+            val src = sel.originalFile()
+            if (src != null) {
+                val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(src.second) ?: "img"
+                QrShare.serve(this, src.first, src.second, "selection.$ext")
+                return@addAction
+            }
             val img = sel.boxImage() ?: return@addAction
             val png = java.io.ByteArrayOutputStream().also { img.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
             QrShare.serve(this, png, "image/png", "selection.png")
@@ -1329,13 +1358,26 @@ object WordOcr {
 // ===== QrShare.kt =====
 /** Shows a QR code over the current screen. Big content is served on the local network while it is open. */
 object QrShare {
+    private var preview: Any? = null     // Bitmap or text shown above the code
+
+    private fun remember(data: ByteArray, type: String) {
+        preview = if (type.startsWith("text/")) String(data) else {
+            val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(data, 0, data.size, o)
+            o.inSampleSize = maxOf(1, maxOf(o.outWidth, o.outHeight) / 1200); o.inJustDecodeBounds = false
+            BitmapFactory.decodeByteArray(data, 0, data.size, o)
+        }
+    }
+
     fun text(from: View, t: String) {
         val bytes = t.toByteArray()
+        preview = t
         if (bytes.size <= 800) show(from, t, "Scan to get the text. Tap to close.", null)
         else serve(from, bytes, "text/plain; charset=utf-8", "selection.txt")
     }
 
     fun serve(from: View, data: ByteArray, type: String, name: String) {
+        remember(data, type)
         val ip = java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
             .filter { n -> n.isUp && listOf("wlan", "ap", "swlan", "eth").any { n.name.startsWith(it) } }
             .flatMap { it.inetAddresses.toList() }
@@ -1417,21 +1459,57 @@ object QrShare {
                 if (v != View.VISIBLE) { server?.close(); post { (parent as? ViewGroup)?.removeView(this) } }
             }
         }
+        // Lens-style screen: back arrow and title, framed code, pull-up style panel.
+        fun dp(v: Int) = (v * ctx.resources.displayMetrics.density).toInt()
+        val wide = LinearLayout.LayoutParams.MATCH_PARENT
+        val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
+        val close = { server?.close(); root.removeView(overlay) }
+        fun label(t: String, sp: Float) = TextView(ctx).apply { text = t; textSize = sp; setTextColor(Color.WHITE); gravity = Gravity.CENTER }
+        val dm = ctx.resources.displayMetrics
+        fun dp(v: Int) = (v * dm.density).toInt()
+        val full = LinearLayout.LayoutParams.MATCH_PARENT
+        val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
+        fun label(t: String, size: Float) = TextView(ctx).apply {
+            text = t; textSize = size; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+        }
+        val close = { server?.close(); root.removeView(overlay) }
+
         overlay.orientation = LinearLayout.VERTICAL
-        overlay.gravity = Gravity.CENTER
-        overlay.setBackgroundColor(Color.argb(0xEE, 0, 0, 0))
+        overlay.setBackgroundColor(Color.BLACK)
         overlay.elevation = 100f
-        val side = (ctx.resources.displayMetrics.widthPixels * 0.8f).toInt()
-        if (qr != null) overlay.addView(android.widget.ImageView(ctx).apply { setImageBitmap(qr) },
+        overlay.isClickable = true           // keeps touches off the picture underneath
+        val bars = ViewCompat.getRootWindowInsets(root)?.getInsets(WindowInsetsCompat.Type.systemBars())
+        overlay.setPadding(0, bars?.top ?: 0, 0, 0)
+
+        overlay.addView(android.widget.FrameLayout(ctx).apply {
+            addView(label("QR share", 22f), android.widget.FrameLayout.LayoutParams(full, full))
+            addView(label("\u2190", 26f).apply { setOnClickListener { close() } },
+                android.widget.FrameLayout.LayoutParams(dp(56), full, Gravity.START))
+        }, LinearLayout.LayoutParams(full, dp(56)))
+
+        val p = preview
+        val top: View = if (p is Bitmap) android.widget.ImageView(ctx).apply { setImageBitmap(p) }
+                        else label(p as? String ?: "", 16f).apply { maxLines = 8; ellipsize = android.text.TextUtils.TruncateAt.END }
+        overlay.addView(top, LinearLayout.LayoutParams(full, 0, 1f).apply { setMargins(dp(24), dp(8), dp(24), dp(16)) })
+
+        val sheet = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            val r = dp(28).toFloat()
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(0x22, 0x23, 0x27)); cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            }
+            setPadding(dp(16), dp(16), dp(16), dp(16) + (bars?.bottom ?: 0))
+        }
+        val side = minOf(dm.widthPixels * 0.65f, dm.heightPixels * 0.34f).toInt()
+        if (qr != null) sheet.addView(android.widget.ImageView(ctx).apply { setImageBitmap(qr) },
             LinearLayout.LayoutParams(side, side))
-        overlay.addView(TextView(ctx).apply {
-            text = caption; setTextColor(Color.WHITE); gravity = Gravity.CENTER; setPadding(48, 36, 48, 0)
-        })
-        if (online != null) overlay.addView(android.widget.Button(ctx).apply {
+        sheet.addView(label(caption.replace("Tap elsewhere to close.", "").replace("Tap to close.", "").trim(), 14f),
+            LinearLayout.LayoutParams(full, wrap).apply { topMargin = dp(12) })
+        if (online != null) sheet.addView(android.widget.Button(ctx).apply {
             text = "Any network: upload (public link, 1 hour)"
-            setOnClickListener { server?.close(); root.removeView(overlay); online() }
-        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = 36 })
-        overlay.setOnClickListener { server?.close(); root.removeView(overlay) }
+            setOnClickListener { close(); online() }
+        }, LinearLayout.LayoutParams(wrap, wrap).apply { topMargin = dp(12) })
+        overlay.addView(sheet, LinearLayout.LayoutParams(full, wrap))
         root.addView(overlay, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
 }
