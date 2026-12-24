@@ -596,7 +596,11 @@ class SelectionView(ctx: Context) : View(ctx) {
         val q = box ?: return null
         if (q.left > 1 || q.top > 1 || q.right < bm.width - 1 || q.bottom < bm.height - 1) return null
         return try {
-            val type = context.contentResolver.getType(u)?.takeIf { it.startsWith("image/") } ?: return null
+            val type = context.contentResolver.getType(u)?.takeIf { it.startsWith("image/") && !it.endsWith("*") }
+                ?: BitmapFactory.Options().also { o ->
+                    o.inJustDecodeBounds = true
+                    context.contentResolver.openInputStream(u)?.use { BitmapFactory.decodeStream(it, null, o) }
+                }.outMimeType ?: return null
             context.contentResolver.openInputStream(u)?.use { it.readBytes() }?.let { it to type }
         } catch (e: Exception) { null }
     }
@@ -1395,13 +1399,18 @@ object QrShare {
                     try {
                         client.use { c ->
                             c.soTimeout = 10000
-                            val ok = c.getInputStream().bufferedReader().readLine()?.split(" ")?.getOrNull(1) == path
+                            val input = c.getInputStream().bufferedReader()
+                            val request = input.readLine()?.split(" ")
+                            while (!input.readLine().isNullOrEmpty()) { }   // unread headers would reset the connection
+                            val ok = request?.getOrNull(1) == path
                             val out = c.getOutputStream()
                             val head = if (ok) "200 OK\r\nContent-Type: $type\r\nContent-Disposition: attachment; filename=\"$name\"\r\nContent-Length: ${data.size}"
                                        else "404 Not Found\r\nContent-Length: 0"
                             out.write("HTTP/1.1 $head\r\nConnection: close\r\n\r\n".toByteArray())
-                            if (ok) out.write(data)
+                            if (ok && request?.getOrNull(0) != "HEAD") out.write(data)
                             out.flush()
+                            c.shutdownOutput()
+                            try { while (input.read() >= 0) { } } catch (_: java.io.IOException) { }
                         }
                     } catch (_: java.io.IOException) { }
                 }.start()
@@ -1412,13 +1421,16 @@ object QrShare {
     }
 
     /** Temporary public upload (Litterbox, deleted after 1 hour); only runs when the button is tapped. */
-    private fun upload(from: View, data: ByteArray, type: String, name: String) {
-        Toast.makeText(from.context, "Uploading...", Toast.LENGTH_SHORT).show()
+    private fun upload(from: View, original: ByteArray, originalType: String, originalName: String) {
+        val screen = show(from, null, "Preparing...", null) ?: return
+        val caption = screen.findViewWithTag<TextView>("caption")
         Thread {
+            val data = original; val type = originalType; val name = originalName   // never re-encoded
             val url = try {
                 val edge = "stc" + java.util.UUID.randomUUID().toString().replace("-", "")
                 val c = java.net.URL("https://litterbox.catbox.moe/resources/internals/api.php").openConnection() as java.net.HttpURLConnection
                 c.connectTimeout = 15000; c.readTimeout = 60000; c.doOutput = true
+                c.setChunkedStreamingMode(16 * 1024)
                 c.setRequestProperty("Content-Type", "multipart/form-data; boundary=$edge")
                 c.setRequestProperty("User-Agent", "ScreenTextCopy")
                 c.outputStream.use { o ->
@@ -1426,20 +1438,29 @@ object QrShare {
                     for ((k, v) in listOf("reqtype" to "fileupload", "time" to "1h"))
                         w("--$edge\r\nContent-Disposition: form-data; name=\"$k\"\r\n\r\n$v\r\n")
                     w("--$edge\r\nContent-Disposition: form-data; name=\"fileToUpload\"; filename=\"$name\"\r\nContent-Type: $type\r\n\r\n")
-                    o.write(data)
+                    var sent = 0
+                    while (sent < data.size) {
+                        if (!screen.isAttachedToWindow) throw java.io.IOException("closed")
+                        val n = minOf(16 * 1024, data.size - sent)
+                        o.write(data, sent, n); o.flush(); sent += n
+                        val percent = sent * 100L / data.size
+                        caption.post { caption.text = "Uploading $percent%" }
+                    }
                     w("\r\n--$edge--\r\n")
                 }
                 c.inputStream.bufferedReader().use { it.readText().trim() }.takeIf { it.startsWith("https://") }
             } catch (_: java.io.IOException) { null }
             from.post {
-                if (url != null) show(from, url, "Scan from any network. Link lasts 1 hour. Tap to close.", null)
+                val parent = screen.parent as? ViewGroup ?: return@post   // closed meanwhile
+                parent.removeView(screen)
+                if (url != null) show(from, url, "Scan from any network. Link lasts 1 hour.", null)
                 else show(from, null, "Upload failed. Check your internet and try again. Tap to close.", null)
             }
         }.start()
     }
 
-    private fun show(from: View, content: String?, caption: String, server: java.net.ServerSocket?, online: (() -> Unit)? = null) {
-        val root = from.rootView as? ViewGroup ?: return
+    private fun show(from: View, content: String?, caption: String, server: java.net.ServerSocket?, online: (() -> Unit)? = null): View? {
+        val root = from.rootView as? ViewGroup ?: return null
         val ctx = from.context
         val qr = content?.let {
             try {
@@ -1449,7 +1470,7 @@ object QrShare {
                 Bitmap.createBitmap(px, 600, 600, Bitmap.Config.ARGB_8888)
             } catch (e: com.google.zxing.WriterException) {
                 Toast.makeText(ctx, "Couldn't make the QR code", Toast.LENGTH_LONG).show()
-                server?.close(); return
+                server?.close(); return null
             }
         }
         val overlay = object : LinearLayout(ctx) {
@@ -1471,6 +1492,7 @@ object QrShare {
         overlay.orientation = LinearLayout.VERTICAL
         overlay.setBackgroundColor(Color.BLACK)
         overlay.elevation = 100f
+        overlay.keepScreenOn = true          // screen-off would stop the local download
         overlay.isClickable = true           // keeps touches off the picture underneath
         val bars = ViewCompat.getRootWindowInsets(root)?.getInsets(WindowInsetsCompat.Type.systemBars())
         overlay.setPadding(0, bars?.top ?: 0, 0, 0)
@@ -1499,11 +1521,13 @@ object QrShare {
             LinearLayout.LayoutParams(side, side))
         sheet.addView(label(caption.replace("Tap elsewhere to close.", "").replace("Tap to close.", "").trim(), 14f),
             LinearLayout.LayoutParams(full, wrap).apply { topMargin = dp(12) })
+        sheet.getChildAt(sheet.childCount - 1).tag = "caption"
         if (online != null) sheet.addView(android.widget.Button(ctx).apply {
             text = "Any network: upload (public link, 1 hour)"
             setOnClickListener { close(); online() }
         }, LinearLayout.LayoutParams(wrap, wrap).apply { topMargin = dp(12) })
         overlay.addView(sheet, LinearLayout.LayoutParams(full, wrap))
         root.addView(overlay, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        return overlay
     }
 }
