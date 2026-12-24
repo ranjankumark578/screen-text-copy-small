@@ -1459,12 +1459,6 @@ object QrShare {
                 if (v != View.VISIBLE) { server?.close(); post { (parent as? ViewGroup)?.removeView(this) } }
             }
         }
-        // Lens-style screen: back arrow and title, framed code, pull-up style panel.
-        fun dp(v: Int) = (v * ctx.resources.displayMetrics.density).toInt()
-        val wide = LinearLayout.LayoutParams.MATCH_PARENT
-        val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
-        val close = { server?.close(); root.removeView(overlay) }
-        fun label(t: String, sp: Float) = TextView(ctx).apply { text = t; textSize = sp; setTextColor(Color.WHITE); gravity = Gravity.CENTER }
         val dm = ctx.resources.displayMetrics
         fun dp(v: Int) = (v * dm.density).toInt()
         val full = LinearLayout.LayoutParams.MATCH_PARENT
