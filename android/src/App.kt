@@ -114,10 +114,11 @@ class AssistSession(private val ctx: Context) : VoiceInteractionSession(ctx) {
         val pn = TranslationPanel(ctx, scope).also { panel = it }
         val tb = SelectionToolbar(ctx).apply {
             addAction("Copy") { copySelection() }
-            addAction("Search") { withSelection { startAssistantActivity(TextActions.searchIntent(it)); hide() } }
+            addAction("Search") { withSelection { startAssistantActivity(TextActions.searchIntent(context, it)); hide() } }
             addAction("Translate") { withSelection { dismiss(); pn.translate(it) } }
             addAction("Share") { withSelection { startAssistantActivity(TextActions.shareIntent(it)); hide() } }
             addAction("Select all") { selection?.selectAll() }
+            addAction("Full screen") { selection?.selectFull() }
         }.also { toolbar = it }
         sel.onSelectionSettled = { r -> if (r == null) tb.dismiss() else tb.showNear(r) }
         sel.onSelectedTextChanged = { t -> if (t == null) pn.dismiss() else pn.preview(t) }
@@ -323,10 +324,11 @@ class ImageActivity : Activity() {
         val panel = TranslationPanel(this, scope)
         toolbar = SelectionToolbar(this).apply {
             addAction("Copy") { copySelection() }
-            addAction("Search") { withSelection { startActivity(TextActions.searchIntent(it)) } }
+            addAction("Search") { withSelection { startActivity(TextActions.searchIntent(context, it)) } }
             addAction("Translate") { withSelection { dismiss(); panel.translate(it) } }
             addAction("Share") { withSelection { startActivity(TextActions.shareIntent(it)) } }
             addAction("Select all") { selection.selectAll() }
+            addAction("Full screen") { selection.selectFull() }
         }
         selection.onSelectionSettled = { r -> if (r == null) toolbar.dismiss() else toolbar.showNear(r) }
         selection.onSelectedTextChanged = { t -> if (t == null) panel.dismiss() else panel.preview(t) }
@@ -517,15 +519,17 @@ class SelectionToolbar(ctx: Context) : LinearLayout(ctx) {
     private val d = ctx.resources.displayMetrics.density
 
     init {
-        orientation = HORIZONTAL
+        orientation = VERTICAL
         visibility = GONE
-        background = GradientDrawable().apply { setColor(Color.rgb(0x2E, 0x2F, 0x33)); cornerRadius = 100 * d }
+        background = GradientDrawable().apply { setColor(Color.rgb(0x2E, 0x2F, 0x33)); cornerRadius = 24 * d }
         clipToOutline = true            // rounds the ripples to the pill shape
         elevation = 8 * d
     }
 
     fun addAction(label: String, onClick: () -> Unit) {
-        addView(TextView(context).apply {
+        val row = (getChildAt(childCount - 1) as? LinearLayout)?.takeIf { it.childCount < 4 }
+            ?: LinearLayout(context).also { it.gravity = Gravity.CENTER; addView(it, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)) }
+        row.addView(TextView(context).apply {
             text = label; textSize = 14f; setTextColor(Color.rgb(0xE8, 0xEA, 0xED))
             gravity = Gravity.CENTER; minHeight = (48 * d).toInt(); minWidth = (48 * d).toInt()
             val h = (14 * d).toInt(); setPadding(h, 0, h, 0)
@@ -599,6 +603,16 @@ class SelectionView(ctx: Context) : View(ctx) {
         val q = box ?: return null
         return words.filter { q.contains(it.rect.centerX(), it.rect.centerY()) }
             .groupBy { it.line }.values.joinToString("\n") { l -> l.joinToString(" ") { it.text } }.ifEmpty { null }
+    }
+
+    /** Boxes the whole picture. */
+    fun selectFull() {
+        val bm = bmp ?: return
+        metrics(bm)
+        a = -1; b = -1
+        onSelectionSettled?.invoke(null); onSelectedTextChanged?.invoke(null)
+        box = RectF(0f, 0f, bm.width.toFloat(), bm.height.toFloat()); invalidate()
+        onBoxSettled?.invoke(RectF(ox, oy, ox + bm.width * scale, oy + bm.height * scale))
     }
 
     private fun clearBox() { removeCallbacks(longPress); box = null; onBoxSettled?.invoke(null) }
@@ -781,6 +795,9 @@ fun boxToolbar(ctx: Context, sel: SelectionView, run: (Intent?, Boolean) -> Unit
         val i = Intent(Intent.ACTION_SEND).setType("image/png").putExtra(Intent.EXTRA_STREAM, u)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         i.clipData = ClipData.newRawUri("image", u)
+        // Search goes straight to the Google app (Lens) when it is installed.
+        val google = Intent(i).setPackage("com.google.android.googlequicksearchbox").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (title.startsWith("Search") && google.resolveActivity(ctx.packageManager) != null) { run(google, true); return }
         run(Intent.createChooser(i, title).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION), true)
     }
     val tb = SelectionToolbar(ctx).apply {
@@ -795,6 +812,7 @@ fun boxToolbar(ctx: Context, sel: SelectionView, run: (Intent?, Boolean) -> Unit
         }
         addAction("Search image") { send("Search with (e.g. Google Lens)") }
         addAction("Share") { send("Share image") }
+        addAction("Full screen") { sel.selectFull() }
     }
     sel.onBoxSettled = { r -> if (r == null) tb.dismiss() else tb.showNear(r) }
     return tb
@@ -824,9 +842,15 @@ object TextActions {
             .setPrimaryClip(ClipData.newPlainText("Text from screen", text))
     }
 
-    /** Web search in the browser. */
-    fun searchIntent(text: String): Intent = Intent(Intent.ACTION_VIEW,
-        Uri.parse("https://www.google.com/search?q=" + Uri.encode(text.take(1500)))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    /** Search in the Google app; the browser if it is missing or disabled. */
+    fun searchIntent(ctx: Context, text: String): Intent {
+        val q = text.take(1500)
+        val google = Intent(Intent.ACTION_WEB_SEARCH).setPackage("com.google.android.googlequicksearchbox")
+            .putExtra("query", q).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (google.resolveActivity(ctx.packageManager) != null) return google
+        return Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q)))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
 
     /** Opens the share sheet. */
     fun shareIntent(text: String): Intent = Intent.createChooser(
