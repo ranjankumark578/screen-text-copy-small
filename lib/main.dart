@@ -267,7 +267,7 @@ class HomePage extends StatelessWidget {
                   const Text(
                     'Copy text from anything on your screen or from any image. Reading and copying work offline; '
                     'the screen and images never leave your PC. Translate sends only the selected text to the '
-                    'MyMemory translation service.',
+                    'MyMemory translation service. Search opens your browser with what you choose.',
                     style: TextStyle(fontSize: 16, height: 1.4),
                   ),
                   const SizedBox(height: 16),
@@ -879,6 +879,8 @@ class _SelectionScreenState extends State<SelectionScreen> {
   String? status = 'Reading text…';
   Rect? anchor;
   Fit? fit;
+  Offset? _boxStart; // picture box being dragged, image pixels
+  Rect? _box;
   bool _disposed = false;
 
   @override
@@ -929,8 +931,12 @@ class _SelectionScreenState extends State<SelectionScreen> {
   void _down(Offset p) {
     final f = fit;
     if (f == null) return;
-    final i = model.hit(f.toImage(p), 48 / f.scale);
+    final q = f.toImage(p);
+    // Starting away from text (or holding Shift) draws a picture box.
+    final i = HardwareKeyboard.instance.isShiftPressed ? -1 : model.hit(q, 16 / f.scale);
     setState(() {
+      _boxStart = i < 0 ? q : null;
+      _box = null;
       model.a = i;
       model.b = i;
       anchor = null; // hide the toolbar while selecting
@@ -940,7 +946,13 @@ class _SelectionScreenState extends State<SelectionScreen> {
 
   void _move(Offset p) {
     final f = fit;
-    if (f == null || model.a < 0) return;
+    if (f == null) return;
+    if (_boxStart != null) {
+      final full = Rect.fromLTWH(0, 0, widget.image.width.toDouble(), widget.image.height.toDouble());
+      setState(() => _box = Rect.fromPoints(_boxStart!, f.toImage(p)).intersect(full));
+      return;
+    }
+    if (model.a < 0) return;
     final i = model.hit(f.toImage(p), 48 / f.scale);
     if (i >= 0 && i != model.b) {
       setState(() => model.b = i);
@@ -950,7 +962,83 @@ class _SelectionScreenState extends State<SelectionScreen> {
 
   void _up() {
     final f = fit;
-    setState(() => anchor = f == null ? null : model.bounds(f));
+    final b = _box;
+    setState(() {
+      if (b != null && f != null && (b.width * f.scale < 24 || b.height * f.scale < 24)) _box = null;
+      anchor = f == null ? null : (_box != null ? f.toView(_box!) : model.bounds(f));
+    });
+  }
+
+  Future<void> _search() async {
+    final t = model.selectedText();
+    if (t == null) return;
+    final url = Uri.https('www.google.com', '/search', {'q': t.length > 1500 ? t.substring(0, 1500) : t}).toString();
+    await widget.onClose();
+    await Process.run('rundll32', ['url.dll,FileProtocolHandler', url]);
+  }
+
+  Future<Uint8List> _boxPng() async {
+    final r = _box!;
+    final rec = ui.PictureRecorder();
+    final out = Rect.fromLTWH(0, 0, r.width.roundToDouble(), r.height.roundToDouble());
+    Canvas(rec).drawImageRect(widget.image, r, out, Paint());
+    final img = await rec.endRecording().toImage(out.width.toInt(), out.height.toInt());
+    final data = await img.toByteData(format: ui.ImageByteFormat.png);
+    img.dispose();
+    return data!.buffer.asUint8List();
+  }
+
+  /// Puts the boxed picture on the clipboard. The path goes in an environment variable, never in the script.
+  Future<bool> _imageToClipboard() async {
+    final dir = await Directory.systemTemp.createTemp('stc');
+    try {
+      final file = await File('${dir.path}\\box.png').writeAsBytes(await _boxPng());
+      final res = await Process.run('powershell', [
+        '-NoProfile',
+        '-STA',
+        '-Command',
+        r'Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $i=[System.Drawing.Image]::FromFile($env:STC_IMG); [System.Windows.Forms.Clipboard]::SetImage($i); $i.Dispose()',
+      ], environment: {'STC_IMG': file.path});
+      return res.exitCode == 0;
+    } finally {
+      await dir.delete(recursive: true);
+    }
+  }
+
+  Future<void> _copyImage({bool search = false}) async {
+    if (!await _imageToClipboard()) {
+      if (!_disposed) setState(() => status = 'Couldn\'t copy the image');
+      return;
+    }
+    if (search) {
+      if (_disposed) return;
+      setState(() => status = 'Image copied. On the page that opens, click the camera icon, then press Ctrl+V.');
+      await Future.delayed(const Duration(seconds: 3));
+    }
+    await widget.onClose();
+    if (search) await Process.run('rundll32', ['url.dll,FileProtocolHandler', 'https://images.google.com/']);
+  }
+
+  Future<void> _copyBoxText() async {
+    final b = _box!;
+    final lines = <int, List<String>>{};
+    for (final w in model.words) {
+      if (b.contains(w.rect.center)) (lines[w.line] ??= []).add(w.text);
+    }
+    if (lines.isEmpty) {
+      setState(() => status = 'No text in this box');
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: lines.values.map((l) => l.join(' ')).join('\n')));
+    await widget.onClose();
+  }
+
+  Future<void> _saveImage() async {
+    final png = await _boxPng();
+    final close = widget.onClose;
+    await close();
+    final path = await FilePicker.platform.saveFile(dialogTitle: 'Save image', fileName: 'selection.png');
+    if (path != null) await File(path).writeAsBytes(png);
   }
 
   Future<void> _copy() async {
@@ -995,6 +1083,8 @@ class _SelectionScreenState extends State<SelectionScreen> {
   void _selectAll() {
     final f = fit;
     setState(() {
+      _box = null;
+      _boxStart = null;
       model.selectAll();
       anchor = f == null ? null : model.bounds(f);
     });
@@ -1026,7 +1116,7 @@ class _SelectionScreenState extends State<SelectionScreen> {
                 onPointerMove: (e) => _move(e.localPosition),
                 onPointerUp: (_) => _up(),
                 onPointerCancel: (_) => _up(),
-                child: CustomPaint(painter: _SelectionPainter(img, model, f), size: Size.infinite),
+                child: CustomPaint(painter: _SelectionPainter(img, model, f, _box), size: Size.infinite),
               ),
             ),
             if (status != null)
@@ -1040,8 +1130,16 @@ class _SelectionScreenState extends State<SelectionScreen> {
               Positioned.fill(
                 child: CustomSingleChildLayout(
                   delegate: PillLayout(anchor!),
-                  child: PillToolbar(actions: [
+                  child: PillToolbar(actions: _box != null
+                      ? [
+                          ('Copy image', _copyImage),
+                          ('Copy text', _copyBoxText),
+                          ('Search image', () => _copyImage(search: true)),
+                          ('Save', _saveImage),
+                        ]
+                      : [
                     ('Copy', _copy),
+                    ('Search', _search),
                     ('Translate', _translate),
                     ('Share', _share),
                     ('Save', _save),
@@ -1059,7 +1157,8 @@ class _SelectionScreenState extends State<SelectionScreen> {
 }
 
 class _SelectionPainter extends CustomPainter {
-  _SelectionPainter(this.image, this.model, this.fit);
+  _SelectionPainter(this.image, this.model, this.fit, this.box);
+  final Rect? box;
   final ui.Image image;
   final SelectionModel model;
   final Fit fit;
@@ -1079,6 +1178,12 @@ class _SelectionPainter extends CustomPainter {
     canvas.drawRect(dst, _dim);
     for (var i = 0; i < model.words.length; i++) {
       canvas.drawRect(fit.toView(model.words[i].rect), model.inSelection(i) ? _fill : _outline);
+    }
+    if (box != null) {
+      canvas.drawRect(fit.toView(box!), Paint()
+        ..style = PaintingStyle.stroke
+        ..color = Colors.white
+        ..strokeWidth = 2);
     }
   }
 
