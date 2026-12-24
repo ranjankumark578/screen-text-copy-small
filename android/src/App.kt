@@ -1,5 +1,6 @@
 package com.example.silentocr
 
+import android.view.ViewGroup
 import java.io.File
 import androidx.core.content.FileProvider
 import android.view.ViewConfiguration
@@ -117,6 +118,7 @@ class AssistSession(private val ctx: Context) : VoiceInteractionSession(ctx) {
             addAction("Search") { withSelection { startAssistantActivity(TextActions.searchIntent(context, it)); hide() } }
             addAction("Translate") { withSelection { dismiss(); pn.translate(it) } }
             addAction("Share") { withSelection { startAssistantActivity(TextActions.shareIntent(it)); hide() } }
+            addAction("QR") { withSelection { QrShare.text(this, it) } }
             addAction("Select all") { selection?.selectAll() }
             addAction("Full screen") { selection?.selectFull() }
         }.also { toolbar = it }
@@ -327,6 +329,7 @@ class ImageActivity : Activity() {
             addAction("Search") { withSelection { startActivity(TextActions.searchIntent(context, it)) } }
             addAction("Translate") { withSelection { dismiss(); panel.translate(it) } }
             addAction("Share") { withSelection { startActivity(TextActions.shareIntent(it)) } }
+            addAction("QR") { withSelection { QrShare.text(this, it) } }
             addAction("Select all") { selection.selectAll() }
             addAction("Full screen") { selection.selectFull() }
         }
@@ -812,6 +815,11 @@ fun boxToolbar(ctx: Context, sel: SelectionView, run: (Intent?, Boolean) -> Unit
         }
         addAction("Search image") { send("Search with (e.g. Google Lens)") }
         addAction("Share") { send("Share image") }
+        addAction("QR") {
+            val img = sel.boxImage() ?: return@addAction
+            val png = java.io.ByteArrayOutputStream().also { img.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+            QrShare.serve(this, png, "image/png", "selection.png")
+        }
         addAction("Full screen") { sel.selectFull() }
     }
     sel.onBoxSettled = { r -> if (r == null) tb.dismiss() else tb.showNear(r) }
@@ -1292,5 +1300,77 @@ object WordOcr {
             line++
         }
         return out to score
+    }
+}
+
+// ===== QrShare.kt =====
+/** Shows a QR code over the current screen. Big content is served on the local network while it is open. */
+object QrShare {
+    fun text(from: View, t: String) {
+        val bytes = t.toByteArray()
+        if (bytes.size <= 800) show(from, t, "Scan to get the text. Tap to close.", null)
+        else serve(from, bytes, "text/plain; charset=utf-8", "selection.txt")
+    }
+
+    fun serve(from: View, data: ByteArray, type: String, name: String) {
+        val ip = java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            .filter { n -> n.isUp && listOf("wlan", "ap", "swlan", "eth").any { n.name.startsWith(it) } }
+            .flatMap { it.inetAddresses.toList() }
+            .firstOrNull { it is java.net.Inet4Address && it.isSiteLocalAddress }
+        if (ip == null) {
+            Toast.makeText(from.context, "Connect to Wi-Fi or turn on your hotspot", Toast.LENGTH_LONG).show()
+            return
+        }
+        val server = java.net.ServerSocket(0)
+        val path = "/" + java.util.UUID.randomUUID().toString().replace("-", "")
+        Thread {
+            while (!server.isClosed) try {
+                val client = server.accept()
+                Thread {
+                    try {
+                        client.use { c ->
+                            c.soTimeout = 10000
+                            val ok = c.getInputStream().bufferedReader().readLine()?.split(" ")?.getOrNull(1) == path
+                            val out = c.getOutputStream()
+                            val head = if (ok) "200 OK\r\nContent-Type: $type\r\nContent-Disposition: attachment; filename=\"$name\"\r\nContent-Length: ${data.size}"
+                                       else "404 Not Found\r\nContent-Length: 0"
+                            out.write("HTTP/1.1 $head\r\nConnection: close\r\n\r\n".toByteArray())
+                            if (ok) out.write(data)
+                            out.flush()
+                        }
+                    } catch (_: java.io.IOException) { }
+                }.start()
+            } catch (_: java.io.IOException) { }
+        }.start()
+        show(from, "http://${ip.hostAddress}:${server.localPort}$path",
+            "Scan on a device on the same Wi-Fi or hotspot to download. Tap to close.", server)
+    }
+
+    private fun show(from: View, content: String, caption: String, server: java.net.ServerSocket?) {
+        val root = from.rootView as? ViewGroup ?: return
+        val ctx = from.context
+        val hints = mapOf(com.google.zxing.EncodeHintType.CHARACTER_SET to "UTF-8", com.google.zxing.EncodeHintType.MARGIN to 4)
+        val m = com.google.zxing.qrcode.QRCodeWriter().encode(content, com.google.zxing.BarcodeFormat.QR_CODE, 600, 600, hints)
+        val px = IntArray(600 * 600) { if (m.get(it % 600, it / 600)) Color.BLACK else Color.WHITE }
+        val overlay = object : LinearLayout(ctx) {
+            override fun onDetachedFromWindow() { super.onDetachedFromWindow(); server?.close() }
+            override fun onWindowVisibilityChanged(v: Int) {
+                super.onWindowVisibilityChanged(v)
+                if (v != View.VISIBLE) { server?.close(); post { (parent as? ViewGroup)?.removeView(this) } }
+            }
+        }
+        overlay.orientation = LinearLayout.VERTICAL
+        overlay.gravity = Gravity.CENTER
+        overlay.setBackgroundColor(Color.argb(0xEE, 0, 0, 0))
+        overlay.elevation = 100f
+        val side = (ctx.resources.displayMetrics.widthPixels * 0.8f).toInt()
+        overlay.addView(android.widget.ImageView(ctx).apply {
+            setImageBitmap(Bitmap.createBitmap(px, 600, 600, Bitmap.Config.ARGB_8888))
+        }, LinearLayout.LayoutParams(side, side))
+        overlay.addView(TextView(ctx).apply {
+            text = caption; setTextColor(Color.WHITE); gravity = Gravity.CENTER; setPadding(48, 36, 48, 0)
+        })
+        overlay.setOnClickListener { server?.close(); root.removeView(overlay) }
+        root.addView(overlay, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
 }
